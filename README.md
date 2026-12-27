@@ -8,7 +8,7 @@ A small Windows tray app that switches your primary display and sound devices, w
 - **Screens per profile:** choose which screens are on, where they stand and their refresh rate. You can try a setup for
   10 seconds before you use it.
 - **Hotkeys** for profiles and for single devices.
-- **Desktop icons** can go back to their places after a switch. See [Desktop icons](docs/desktop-icons.md).
+- **Desktop icons** can go back to their places after a switch and sync between monitor changes for example 1920x1080 to 3840x2160. See [Desktop icons](docs/desktop-icons.md).
 - **Your own names** for screens and sound devices, and you can hide the ones you don't use.
 
 ## Install
