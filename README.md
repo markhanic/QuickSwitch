@@ -1,0 +1,68 @@
+# QuickSwitch
+
+A small Windows tray app that switches your primary display and sound devices, with a click or a hotkey.
+
+- **Switch** the primary display, sound output and microphone from the tray menu.
+- **Profiles** change displays and sound together. Anything that already matches is left alone, so profiles that use the
+  same screen only change the sound.
+- **Screens per profile:** choose which screens are on, where they stand and their refresh rate. You can try a setup for
+  10 seconds before you use it.
+- **Hotkeys** for profiles and for single devices.
+- **Desktop icons** can go back to their places after a switch. See [Desktop icons](docs/desktop-icons.md).
+- **Your own names** for screens and sound devices, and you can hide the ones you don't use.
+
+## Install
+
+Download one of these from the Releases page:
+
+| File | For |
+|---|---|
+| `QuickSwitch-Setup.exe` | A normal install, with a Start menu shortcut. Doesn't need administrator rights. |
+| `QuickSwitch-portable.zip` | No install. Unzip it anywhere and run `QuickSwitch.exe`. |
+
+The files aren't signed, so Windows may show a "Windows protected your PC" warning the first time. If you downloaded the
+file from this project's Releases page, choose **More info**, then **Run anyway**. You can also [build it yourself](#build).
+
+**Update:** run the new setup, or replace `QuickSwitch.exe` in the portable folder after closing it. Your settings are kept.
+
+## Use
+
+Click the QuickSwitch icon by the clock. It may be behind the small arrow. Choose **Edit profiles...** to make your first
+profile and give it a hotkey.
+
+If a hotkey can't be used, Windows or another program already has it. Choose another one.
+
+## Remove
+
+- **Installed:** open **Settings > Apps > Installed apps** in Windows, find QuickSwitch and choose **Uninstall**. You can
+  choose whether to delete your settings too.
+- **Portable:** first turn off **Start with Windows** and **Tighter icon grid** in the menu, if you use them. Then choose
+  **Exit** and delete the folder.
+
+## Good to know
+
+- Needs 64-bit Windows 10 or 11 and .NET Framework 4.8. Windows 11 includes it, and so do newer versions of Windows 10.
+  It has been tested on Windows 11 only.
+- Settings are text files next to `QuickSwitch.exe`, or in `%APPDATA%\QuickSwitch` if that folder can't be written to. They
+  contain device names and the names of the items on your desktop, so check them before you share them.
+- QuickSwitch doesn't connect to the internet.
+- Windows has no official way for programs to change the default sound device, so a future Windows update could break
+  that part.
+
+## Build
+
+Everything needed is included in Windows. In PowerShell, in this folder:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build.ps1
+```
+
+This makes `QuickSwitch.exe`. Close QuickSwitch first if it runs from this folder. `release.ps1` makes the setup and the
+portable zip in `dist`.
+
+The setup is the same program under another name: when the file name contains "Setup", it installs itself. For scripts,
+it accepts `--quiet`, with `--startup` and `--desktop` if you want those.
+
+## License
+
+[MIT](LICENSE)

@@ -1,0 +1,6 @@
+# Built program
+QuickSwitch.exe
+dist/
+
+# Your own settings: device names, profiles and desktop file names
+QuickSwitch.*.txt
