@@ -23,7 +23,9 @@ Download one of these from the Releases page:
 The files aren't signed, so Windows may show a "Windows protected your PC" warning the first time. If you downloaded the
 file from this project's Releases page, choose **More info**, then **Run anyway**. You can also [build it yourself](#build).
 
-**Update:** run the new setup, or replace `QuickSwitch.exe` in the portable folder after closing it. Your settings are kept.
+**Update:** choose **Check for updates...** in the menu. If there is a new version, QuickSwitch can download it, install it and
+start again. This works for the portable version too, and your settings are kept. Version 1.0.0 doesn't have this yet, so
+run the new setup once, or replace `QuickSwitch.exe` in the portable folder after closing it.
 
 ## Use
 
@@ -45,7 +47,8 @@ If a hotkey can't be used, Windows or another program already has it. Choose ano
   It has been tested on Windows 11 only.
 - Settings are text files next to `QuickSwitch.exe`, or in `%APPDATA%\QuickSwitch` if that folder can't be written to. They
   contain device names and the names of the items on your desktop, so check them before you share them.
-- QuickSwitch doesn't connect to the internet.
+- QuickSwitch only connects to the internet when you choose **Check for updates...**. It then asks GitHub for the newest
+  release and checks the download against the checksum GitHub lists.
 - Windows has no official way for programs to change the default sound device, so a future Windows update could break
   that part.
 

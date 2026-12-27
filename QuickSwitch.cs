@@ -17,7 +17,7 @@ using Microsoft.Win32;
 
 static class App
 {
-    public const string Name = "QuickSwitch", Version = "1.0.0";
+    public const string Name = "QuickSwitch", Version = "1.1.0";
     public static readonly int CloseMessage = RegisterWindowMessage(Name + ".Close"); // sent by the setup
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int RegisterWindowMessage(string name);
 }
@@ -69,6 +69,7 @@ static class Program
             // Icons can have been moved in ways that aren't noticed, or just after a switch.
             Microsoft.Win32.SystemEvents.SessionEnding += delegate { IconKeeper.OnExit(); };
             IconKeeper.Start(args.Length == 1 && args[0] == "--restore-icons");
+            ThreadPool.QueueUserWorkItem(delegate { Thread.Sleep(5000); Updater.CleanUp(); }); // after an update
             using (var tray = new Tray()) Application.Run();
             IconKeeper.OnExit();
         }
@@ -198,6 +199,25 @@ class Tray : IDisposable
         Names.Update(profiles, hotkeys);
     }
 
+    bool checking;
+
+    void CheckForUpdates()
+    {
+        if (form != null) { form.Activate(); return; }
+        if (checking) return;
+        checking = true;
+        var worker = new BackgroundWorker();
+        worker.DoWork += delegate(object s, DoWorkEventArgs e) { e.Result = Updater.Find(); };
+        worker.RunWorkerCompleted += delegate(object s, RunWorkerCompletedEventArgs e)
+        {
+            checking = false;
+            if (e.Error != null) icon.ShowBalloonTip(5000, "Couldn't check for updates", e.Error.Message, ToolTipIcon.Warning);
+            else if (e.Result == null) icon.ShowBalloonTip(5000, "QuickSwitch is up to date", "You have the newest version, " + App.Version + ".", ToolTipIcon.Info);
+            else Edit(() => new UpdateForm((Updater.Release)e.Result));
+        };
+        worker.RunWorkerAsync();
+    }
+
     void Edit(Func<Form> create)
     {
         if (form != null) { form.Activate(); return; }
@@ -290,6 +310,7 @@ class Tray : IDisposable
         };
         if (!hidden.Contains(Hidden.DesktopIcons)) menu.Items.Add(DesktopIconsMenu());
         menu.Items.Add(HideMenu(connected));
+        menu.Items.Add("Check for updates...", null, delegate { CheckForUpdates(); });
         menu.Items.Add("Exit", null, delegate { icon.Visible = false; Application.Exit(); });
 
         var blank = new Bitmap(16 * dpi / 96, 16 * dpi / 96);
@@ -1329,6 +1350,7 @@ static class Setup
     static string Desktop { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), App.Name + ".lnk"); } }
 
     public static bool Installed { get { return File.Exists(Exe); } }
+    public static bool IsInstalledCopy { get { return Exe.Equals(Application.ExecutablePath, StringComparison.OrdinalIgnoreCase); } }
     public static bool OnDesktop { get { return File.Exists(Desktop); } }
 
     // Runs the setup or uninstaller if this start is for one of them.
@@ -1338,15 +1360,17 @@ static class Setup
         bool remove = Array.IndexOf(args, "--uninstall") >= 0, quiet = Array.IndexOf(args, "--quiet") >= 0;
         if (!remove && Path.GetFileName(Application.ExecutablePath).IndexOf("Setup", StringComparison.OrdinalIgnoreCase) < 0) return false;
         Application.EnableVisualStyles();
+        int replace = Array.IndexOf(args, "--replace");
         try
         {
-            if (quiet && remove) Remove(Array.IndexOf(args, "--delete-settings") >= 0);
+            if (quiet && !remove && replace >= 0 && replace + 1 < args.Length) Replace(args[replace + 1]);
+            else if (quiet && remove) Remove(Array.IndexOf(args, "--delete-settings") >= 0);
             else if (quiet) Install(Array.IndexOf(args, "--startup") >= 0, Array.IndexOf(args, "--desktop") >= 0, null);
             else using (var form = new SetupForm(remove)) Application.Run(form);
         }
         catch (Exception ex)
         {
-            if (!quiet) MessageBox.Show(ex.Message, App.Name, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            if (!quiet || Array.IndexOf(args, "--errors") >= 0) MessageBox.Show(ex.Message, App.Name, MessageBoxButtons.OK, MessageBoxIcon.Error);
             result = 1;
         }
         return true;
@@ -1378,6 +1402,15 @@ static class Setup
             key.SetValue("NoRepair", 1, RegistryValueKind.DWord);
         }
         System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Exe) { WorkingDirectory = Folder });
+    }
+
+    // Updates a portable copy where it is.
+    static void Replace(string exe)
+    {
+        if (!File.Exists(exe)) throw new FileNotFoundException("QuickSwitch isn't there any more: " + exe);
+        CloseRunning();
+        try { File.WriteAllBytes(exe, File.ReadAllBytes(Application.ExecutablePath)); }
+        finally { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe) { WorkingDirectory = Path.GetDirectoryName(exe) }); }
     }
 
     public static void Remove(bool deleteSettings)
@@ -1503,6 +1536,128 @@ class SetupForm : ScaledForm
         var box = new CheckBox { Text = text, AutoSize = true, Checked = isChecked };
         if (shown) layout.Controls.Add(box);
         return box;
+    }
+}
+
+// ---------------------------------------------------------------- Updates
+
+// Finds and installs newer releases from GitHub. Only goes online when the user asks for it.
+static class Updater
+{
+    const string Repo = "markhanic/QuickSwitch";
+    const string LatestUrl = "https://api.github.com/repos/" + Repo + "/releases/latest";
+    const string ReleasesUrl = "https://github.com/" + Repo + "/releases/";
+    const string SetupName = "QuickSwitch-Setup.exe";
+
+    public class Release { public Version Version; public string Page, Url, Hash; }
+
+    // The latest release if it is newer than this program, otherwise null.
+    public static Release Find()
+    {
+        string json;
+        using (var web = Web()) json = web.DownloadString(LatestUrl);
+        var latest = new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
+        var version = new Version(((string)latest["tag_name"]).TrimStart('v'));
+        if (version <= new Version(App.Version)) return null;
+        var release = new Release { Version = version, Page = ReleasesUrl + "tag/" + latest["tag_name"] };
+        foreach (Dictionary<string, object> file in (System.Collections.IEnumerable)latest["assets"])
+        {
+            if (!SetupName.Equals(file["name"])) continue;
+            object hash;
+            release.Url = (string)file["browser_download_url"];
+            if (file.TryGetValue("digest", out hash)) release.Hash = hash as string;
+        }
+        if (release.Url == null || !release.Url.StartsWith(ReleasesUrl) || release.Hash == null || !release.Hash.StartsWith("sha256:"))
+            throw new InvalidDataException("Version " + version + " is out, but it can't be installed from here. Get it from " + ReleasesUrl);
+        return release;
+    }
+
+    // Downloads the setup, and returns its path if the file is exactly the one that was released.
+    public static string Download(Release release)
+    {
+        CleanUp();
+        byte[] data;
+        using (var web = Web()) data = web.DownloadData(release.Url);
+        using (var sha = System.Security.Cryptography.SHA256.Create())
+            if (BitConverter.ToString(sha.ComputeHash(data)).Replace("-", "").ToLowerInvariant() != release.Hash.Substring(7).ToLowerInvariant())
+                throw new InvalidDataException("The download was damaged. Nothing has been changed. Try again later.");
+        string folder = TempFolders + Guid.NewGuid().ToString("N");
+        Directory.CreateDirectory(folder);
+        string path = Path.Combine(folder, SetupName);
+        File.WriteAllBytes(path, data);
+        return path;
+    }
+
+    // Starts the setup, which closes this program, replaces it and starts it again.
+    public static void Install(string setup)
+    {
+        string arguments = Setup.IsInstalledCopy
+            ? "--quiet --errors" + (Startup.Enabled ? " --startup" : "") + (Setup.OnDesktop ? " --desktop" : "")
+            : "--quiet --errors --replace \"" + Application.ExecutablePath + "\"";
+        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(setup, arguments) { UseShellExecute = false, WorkingDirectory = Path.GetTempPath() });
+    }
+
+    static string TempFolders { get { return Path.Combine(Path.GetTempPath(), App.Name + "-update-"); } }
+
+    // Removes the setup of an earlier update.
+    public static void CleanUp()
+    {
+        try
+        {
+            foreach (string folder in Directory.GetDirectories(Path.GetTempPath(), App.Name + "-update-*"))
+            {
+                File.Delete(Path.Combine(folder, SetupName));
+                Directory.Delete(folder);
+            }
+        }
+        catch (Exception) { } // still in use; the next update removes it
+    }
+
+    static System.Net.WebClient Web()
+    {
+        System.Net.ServicePointManager.SecurityProtocol = System.Net.SecurityProtocolType.Tls12;
+        var web = new System.Net.WebClient { Encoding = Encoding.UTF8 };
+        web.Headers["User-Agent"] = "QuickSwitch"; // GitHub requires a name
+        return web;
+    }
+}
+
+class UpdateForm : ScaledForm
+{
+    public UpdateForm(Updater.Release release)
+    {
+        Text = "QuickSwitch update";
+        var layout = new TableLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 1, Padding = new Padding(16) };
+        var text = new Label { AutoSize = true, MaximumSize = new Size(420, 0), Margin = new Padding(3, 3, 3, 6) };
+        text.Text = "QuickSwitch " + release.Version + " is available. You have " + App.Version + ".\nQuickSwitch restarts when it is updated. Your settings are kept.";
+        var news = new LinkLabel { Text = "What's new", AutoSize = true, Margin = new Padding(3, 3, 3, 12) };
+        news.LinkClicked += delegate { System.Diagnostics.Process.Start(release.Page); };
+        var buttons = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, Margin = new Padding(0) };
+        var update = new FitButton { Text = "Update", AutoSize = true };
+        var cancel = new FitButton { Text = "Not now", AutoSize = true, DialogResult = DialogResult.Cancel };
+        buttons.Controls.Add(update);
+        buttons.Controls.Add(cancel);
+        layout.Controls.Add(text);
+        layout.Controls.Add(news);
+        layout.Controls.Add(buttons);
+        Controls.Add(layout);
+        AcceptButton = update;
+        CancelButton = cancel;
+        update.Click += delegate
+        {
+            update.Enabled = false;
+            update.Text = "Updating...";
+            var worker = new BackgroundWorker();
+            worker.DoWork += delegate { Updater.Install(Updater.Download(release)); };
+            worker.RunWorkerCompleted += delegate(object s, RunWorkerCompletedEventArgs e)
+            {
+                if (IsDisposed || e.Error == null) return; // the setup closes the program
+                text.Text = "Couldn't update: " + e.Error.Message;
+                update.Text = "Try again";
+                update.Enabled = true;
+            };
+            worker.RunWorkerAsync();
+        };
     }
 }
 
