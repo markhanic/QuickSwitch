@@ -52,7 +52,7 @@ If a hotkey can't be used, Windows or another program already has it. Choose ano
 - Windows has no official way for programs to change the default sound device, so a future Windows update could break
   that part.
 
-## Build
+## Build (For devs)
 
 Everything needed is included in Windows. In PowerShell, in this folder:
 
