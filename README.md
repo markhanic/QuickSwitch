@@ -9,6 +9,9 @@ A small Windows tray app that switches your primary display and sound devices, w
   10 seconds before you use it.
 - **Hotkeys** for profiles and for single devices.
 - **Desktop icons** can go back to their places after a switch and sync between monitor changes for example 1920x1080 to 3840x2160. See [Desktop icons](docs/desktop-icons.md).
+- **Ignore TVs and monitors turning on or off:** Windows can change your sound and screens when a TV starts. Turn this on in
+  the menu, and QuickSwitch puts them back. Changes you make yourself are left alone. TV and monitor sound that isn't in
+  use is also disabled in Windows, so choose it in QuickSwitch instead. It is enabled again when you exit QuickSwitch.
 - **Your own names** for screens and sound devices, and you can hide the ones you don't use.
 
 ## Install

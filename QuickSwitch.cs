@@ -17,7 +17,7 @@ using Microsoft.Win32;
 
 static class App
 {
-    public const string Name = "QuickSwitch", Version = "1.1.0";
+    public const string Name = "QuickSwitch", Version = "1.2.0";
     public static readonly int CloseMessage = RegisterWindowMessage(Name + ".Close"); // sent by the setup
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int RegisterWindowMessage(string name);
 }
@@ -72,6 +72,7 @@ static class Program
             ThreadPool.QueueUserWorkItem(delegate { Thread.Sleep(5000); Updater.CleanUp(); }); // after an update
             using (var tray = new Tray()) Application.Run();
             IconKeeper.OnExit();
+            if (SetupGuard.Enabled) SoundLock.Release();
         }
         return 0;
     }
@@ -132,6 +133,8 @@ class Tray : IDisposable
         keys.Pressed += OnHotkey;
         soundTimer.Tick += delegate { SettleSound(); };
         IconGrid.Start();
+        try { SetupGuard.Start(); }
+        catch (Exception) { } // switching still works without it
         string error;
         try
         {
@@ -156,6 +159,7 @@ class Tray : IDisposable
     void OnHotkey(Hotkey hotkey)
     {
         if (hotkey.Profile != null) { ApplyProfile(hotkey.Profile); return; }
+        SetupGuard.OnOwnSwitch();
         soundTimer.Stop();
         try
         {
@@ -171,7 +175,9 @@ class Tray : IDisposable
     {
         List<string> changed, failed;
         soundTimer.Stop();
+        SetupGuard.OnOwnSwitch();
         if (profile.Apply(out changed, out failed)) { settling = profile; soundTicks = 0; soundTimer.Start(); }
+        SetupGuard.OnOwnSwitch(); // counts from when the screens are done
         if (failed.Count > 0) ShowError(profile.Name, string.Join("\n", failed.ToArray()));
         else icon.ShowBalloonTip(2000, profile.Name,
             changed.Count == 0 ? "Already active" : string.Join("\n", changed.ToArray()), ToolTipIcon.None);
@@ -308,6 +314,12 @@ class Tray : IDisposable
             try { Startup.Set(!startup); }
             catch (Exception ex) { icon.ShowBalloonTip(5000, "Couldn't change startup", ex.Message, ToolTipIcon.Error); }
         };
+        bool keepSetup = SetupGuard.Enabled;
+        if (!hidden.Contains(Hidden.KeepSetup)) Item(KeepSetupText, keepSetup, Keys.None).Click += delegate
+        {
+            try { SetupGuard.SetEnabled(!keepSetup); }
+            catch (Exception ex) { icon.ShowBalloonTip(5000, "Couldn't change the setting", ex.Message, ToolTipIcon.Error); }
+        };
         if (!hidden.Contains(Hidden.DesktopIcons)) menu.Items.Add(DesktopIconsMenu());
         menu.Items.Add(HideMenu(connected));
         menu.Items.Add("Check for updates...", null, delegate { CheckForUpdates(); });
@@ -328,6 +340,8 @@ class Tray : IDisposable
             if (item.HasDropDownItems) SetImages(item.DropDownItems, image);
         }
     }
+
+    const string KeepSetupText = "Ignore TVs and monitors turning on or off";
 
     ToolStripMenuItem DesktopIconsMenu()
     {
@@ -383,6 +397,7 @@ class Tray : IDisposable
         HideItem(hide, "Device hotkeys...", Hidden.DeviceHotkeys);
         HideItem(hide, "Rename devices...", Hidden.Rename);
         HideItem(hide, "Start with Windows", Hidden.StartWithWindows);
+        HideItem(hide, KeepSetupText, Hidden.KeepSetup);
         HideItem(hide, "Desktop icons", Hidden.DesktopIcons);
         // Stay open so several items can be ticked in one go.
         hide.DropDown.Closing += delegate(object s, ToolStripDropDownClosingEventArgs e)
@@ -425,6 +440,7 @@ class Tray : IDisposable
         {
             soundTimer.Stop();
             if (device.IsCurrent) return;
+            SetupGuard.OnOwnSwitch();
             try { device.Switch(); }
             catch (Exception ex) { ShowError(device.Name, ex.Message); }
         };
@@ -574,7 +590,18 @@ class HotkeyWindow : NativeWindow, IDisposable
     // Sent to all windows when Explorer has restarted.
     static readonly int newTaskbar = App.RegisterWindowMessage("TaskbarCreated");
 
-    public HotkeyWindow() { CreateHandle(new CreateParams()); }
+    public HotkeyWindow()
+    {
+        CreateHandle(new CreateParams());
+        // Ask to be told when a screen is connected or disconnected. Windows stops that when the window closes.
+        var filter = new ScreenFilter { Size = Marshal.SizeOf(typeof(ScreenFilter)), Type = 5, Kind = new Guid("E6F07B5F-EE97-4A90-B076-33F57BF4EAA7") };
+        RegisterDeviceNotification(Handle, ref filter, 0);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct ScreenFilter { public int Size, Type, Reserved; public Guid Kind; public int Name; }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr RegisterDeviceNotification(IntPtr window, ref ScreenFilter filter, int flags);
 
     // Replaces the active hotkeys. Returns a message naming any that another program already uses.
     public string Register(List<Hotkey> hotkeys)
@@ -604,6 +631,12 @@ class HotkeyWindow : NativeWindow, IDisposable
     {
         Hotkey hotkey;
         if (m.Msg == App.CloseMessage) Application.Exit();
+        if (m.Msg == 0x219) // a device was connected or disconnected
+        {
+            int what = (int)m.WParam;
+            if ((what == 0x8000 || what == 0x8004) && m.LParam != IntPtr.Zero && Marshal.ReadInt32(m.LParam, 4) == 5) SetupGuard.OnScreenNews(); // a screen
+            else SetupGuard.OnDevicesChanged();
+        }
         if (m.Msg == newTaskbar) IconGrid.OnNewDesktop();
         if (m.Msg == 0x312 && active.TryGetValue((int)m.WParam, out hotkey) && Pressed != null) Pressed(hotkey);
         base.WndProc(ref m);
@@ -1043,6 +1076,7 @@ class ScreenForm : ScaledForm
         var back = ScreenSetup.FromCurrent();
         string backPrimary = Displays.List().Find(d => d.IsPrimary).Id;
         var sound = CurrentSound();
+        SetupGuard.Stop(); // it must not end the test
         IconKeeper.BeforeSwitch();
         try
         {
@@ -1052,9 +1086,12 @@ class ScreenForm : ScaledForm
         }
         finally
         {
+            back.TurnOffOthers();
             back.Apply(backPrimary);
             IconKeeper.AfterSwitch();
             KeepSound(sound);
+            SetupGuard.Start();
+            SetupGuard.OnOwnSwitch();
         }
     }
 
@@ -1264,7 +1301,8 @@ class RenameForm : ScaledForm
 static class Hidden
 {
     public const string DeviceHotkeys = "command\tdevice hotkeys", StartWithWindows = "command\tstart with windows",
-        Rename = "command\trename devices", DesktopIcons = "command\tdesktop icons";
+        Rename = "command\trename devices", DesktopIcons = "command\tdesktop icons",
+        KeepSetup = "command\tkeep setup";
 
     public static string Key(Device d) { return d.Kind + "\t" + d.Id; }
     public static string Key(Profile p) { return "profile\t" + p.Name; }
@@ -1278,6 +1316,317 @@ static class Hidden
     }
 
     public static void Save(HashSet<string> hidden) { File.WriteAllLines(FilePath, hidden); }
+}
+
+// ---------------------------------------------------------------- Keep the setup when a screen turns on
+
+// Windows can change the default sound device and the screens when a TV or monitor is turned on or off. This puts back
+// what was in use before. Changes made in QuickSwitch or Windows at other times are left alone. Works from events only.
+static class SetupGuard
+{
+    const int Quiet = 30000; // a TV can connect several times while it starts, so it is over after this long without news
+    const int Near = 3000; // a sound change this close to a sound device coming or going was made by Windows
+    const int Slow = 12000; // Windows can need this long to change the screens after one is connected
+    const int MostTries = 10, MostScreenTries = 3; // for each time a screen turns on, so that this never fights with another program
+
+    static string SettingPath { get { return Path.Combine(Store.Folder, "QuickSwitch.keepsetup.txt"); } }
+
+    public static bool Enabled
+    {
+        get
+        {
+            try { return File.Exists(SettingPath) && File.ReadAllText(SettingPath).Trim() == "on"; }
+            catch (Exception) { return false; }
+        }
+    }
+
+    public static void SetEnabled(bool on)
+    {
+        File.WriteAllText(SettingPath, on ? "on" : "off");
+        if (on) { Start(); return; }
+        Stop();
+        SoundLock.Forget();
+    }
+
+    static readonly System.Windows.Forms.Timer timer = CreateTimer();
+    static SynchronizationContext ui;
+    static Listener listener;
+    static IMMDeviceEnumerator devices; // kept so that Windows keeps reporting to the listener
+
+    // What to keep: the sound devices for normal sound and calls, and the screens.
+    static readonly string[] sound = new string[4];
+    static ScreenSetup screens;
+    static string primary;
+    static HashSet<string> connected;
+
+    // Times in Environment.TickCount; 0 means not now.
+    static int soundNews, screenNews, ownSwitch, soundChanged, screensChanged;
+    static int tries, screenTries;
+
+    static System.Windows.Forms.Timer CreateTimer()
+    {
+        var t = new System.Windows.Forms.Timer();
+        t.Tick += delegate { Check(); };
+        return t;
+    }
+
+    public static void Start()
+    {
+        if (!Enabled || listener != null) return;
+        ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
+        listener = new Listener();
+        devices = (IMMDeviceEnumerator)new MMDeviceEnumerator();
+        Marshal.ThrowExceptionForHR(devices.RegisterEndpointNotificationCallback(listener));
+        SystemEvents.DisplaySettingsChanged += OnScreensChanged;
+        soundNews = screenNews = ownSwitch = soundChanged = screensChanged = 0;
+        try { connected = Displays.ConnectedIds(); }
+        catch (Exception) { connected = new HashSet<string>(); }
+        RememberSound();
+        RememberScreens();
+    }
+
+    public static void Stop()
+    {
+        if (listener == null) return;
+        timer.Stop();
+        SystemEvents.DisplaySettingsChanged -= OnScreensChanged;
+        devices.UnregisterEndpointNotificationCallback(listener);
+        listener = null;
+        devices = null;
+    }
+
+    static int Now { get { int now = Environment.TickCount; return now == 0 ? 1 : now; } }
+    static bool Within(int since, int milliseconds) { return since != 0 && Environment.TickCount - since < milliseconds; }
+
+    // The user switches something here: take over the result once it has settled.
+    public static void OnOwnSwitch()
+    {
+        if (listener == null) return;
+        ownSwitch = Now;
+        soundNews = screenNews = soundChanged = screensChanged = 0;
+        Plan(1000);
+    }
+
+    // Something was connected or disconnected. Only screens matter, not for example a USB headset.
+    public static void OnDevicesChanged()
+    {
+        if (listener == null) return;
+        try
+        {
+            var now = Displays.ConnectedIds();
+            if (now.SetEquals(connected)) return;
+            connected = now;
+            OnScreenNews();
+        }
+        catch (Win32Exception) { } // changing right now; more news follows
+    }
+
+    public static void OnScreenNews()
+    {
+        if (listener == null || Within(ownSwitch, 10000)) return;
+        if (!Within(screenNews, Quiet) && !Within(soundNews, Quiet)) tries = screenTries = 0;
+        screenNews = Now;
+        Plan(300);
+    }
+
+    // The sound output of a TV or monitor came or went.
+    public static void OnSoundNews()
+    {
+        if (listener == null || Within(ownSwitch, 10000)) return;
+        if (!Within(screenNews, Quiet) && !Within(soundNews, Quiet)) tries = screenTries = 0;
+        soundNews = Now;
+        LockSound();
+        Plan(300);
+    }
+
+    public static void OnSoundChanged()
+    {
+        if (listener == null) return;
+        soundChanged = Now;
+        Plan(300);
+    }
+
+    static void OnScreensChanged(object sender, EventArgs e)
+    {
+        OnDevicesChanged();
+        if (listener == null) return;
+        screensChanged = Now;
+        Plan(300);
+    }
+
+    static void Plan(int milliseconds)
+    {
+        timer.Stop();
+        timer.Interval = milliseconds;
+        timer.Start();
+    }
+
+    static void Check()
+    {
+        timer.Stop();
+        try
+        {
+            if (Within(ownSwitch, 10000)) { Plan(2000); return; }
+            if (ownSwitch != 0) { ownSwitch = soundNews = screenNews = soundChanged = screensChanged = 0; RememberSound(); RememberScreens(); return; }
+            CheckScreens();
+            CheckSound();
+        }
+        catch (Exception) { } // devices can vanish while being read; more news follows
+        if (soundNews != 0 || screenNews != 0 || soundChanged != 0 || screensChanged != 0) Plan(1000);
+    }
+
+    static void CheckSound()
+    {
+        if (soundNews == 0)
+        {
+            // Without news about a screen, the change was made on purpose. Wait first: the news can come after the change.
+            if (soundChanged != 0 && !Within(soundChanged, Near)) { soundChanged = 0; RememberSound(); }
+            return;
+        }
+        bool over = !Within(soundNews, Quiet);
+        // Long after the last news, it is the user who picks another device.
+        bool byUser = soundChanged != 0 && soundChanged - soundNews > Near;
+        if (byUser || over) { if (over) soundNews = 0; soundChanged = 0; RememberSound(); return; }
+        for (int i = 0; i < sound.Length; i++)
+        {
+            var flow = i < 2 ? Flow.Output : Flow.Input;
+            string now = Audio.DefaultId(flow, i % 2 + 1);
+            if (sound[i] == null || now == sound[i] || !Audio.IsActive(sound[i]) || tries >= MostTries) continue;
+            tries++;
+            if (i % 2 == 0) Audio.SetRole(sound[i], 0);
+            Audio.SetRole(sound[i], i % 2 + 1);
+            soundChanged = 0;
+        }
+        if (soundChanged != 0 && !Within(soundChanged, Near)) soundChanged = 0;
+    }
+
+    static void CheckScreens()
+    {
+        if (screenNews == 0)
+        {
+            if (screensChanged != 0 && !Within(screensChanged, Near)) { screensChanged = 0; RememberScreens(); }
+            return;
+        }
+        bool over = !Within(screenNews, Quiet);
+        bool byUser = screensChanged != 0 && screensChanged - screenNews > Slow;
+        if (byUser || over) { if (over) screenNews = 0; screensChanged = 0; RememberScreens(); return; }
+        if (screens == null) return;
+        screens.TurnOffOthers();
+        if (screens.IsActive(primary) || screenTries >= MostScreenTries) return;
+        if (!screens.Screens.TrueForAll(s => !s.On || connected.Contains(s.Id))) return; // one of them is gone; it may come back
+        screenTries++;
+        IconKeeper.BeforeSwitch();
+        screens.Apply(primary);
+        IconKeeper.AfterSwitch();
+        screensChanged = 0;
+        screenNews = Now; // the change itself can make screens reconnect
+    }
+
+    static void RememberSound()
+    {
+        for (int i = 0; i < sound.Length; i++)
+            try { sound[i] = Audio.DefaultId(i < 2 ? Flow.Output : Flow.Input, i % 2 + 1); }
+            catch (Exception) { sound[i] = null; }
+        LockSound();
+    }
+
+    static void LockSound()
+    {
+        try { SoundLock.Lock(sound[0], sound[1]); }
+        catch (Exception) { } // without it the sound is still put back afterwards
+    }
+
+    static void RememberScreens()
+    {
+        try
+        {
+            var now = Displays.List().Find(d => d.IsPrimary);
+            if (now == null) return;
+            screens = ScreenSetup.FromCurrent();
+            primary = now.Id;
+        }
+        catch (Exception) { screens = null; }
+    }
+
+    // Called by Windows on another thread.
+    [ComVisible(true)]
+    class Listener : IMMNotificationClient
+    {
+        int News(string id)
+        {
+            ui.Post(delegate { try { if (Audio.IsOnScreen(id)) OnSoundNews(); } catch (Exception) { } }, null);
+            return 0;
+        }
+
+        public int OnDeviceStateChanged(string id, int state) { return state == 2 ? 0 : News(id); } // 2: disabled, so Windows won't use it
+        public int OnDeviceAdded(string id) { return News(id); }
+        public int OnDeviceRemoved(string id) { return 0; }
+        public int OnDefaultDeviceChanged(int flow, int role, string id) { ui.Post(delegate { OnSoundChanged(); }, null); return 0; }
+        public int OnPropertyValueChanged(string id, PropertyKey key) { return 0; }
+    }
+}
+
+// Disables the sound outputs of TVs and monitors that aren't in use, so that Windows can't switch to them when their
+// screen turns on. They stay in QuickSwitch's menu and are enabled when chosen there. Part of SetupGuard.
+static class SoundLock
+{
+    static string FilePath { get { return Path.Combine(Store.Folder, "QuickSwitch.soundlock.txt"); } }
+
+    static HashSet<string> known = new HashSet<string>(); // every output this has disabled, also in earlier runs
+    static readonly HashSet<string> locked = new HashSet<string>();
+
+    static HashSet<string> Load()
+    {
+        try { return new HashSet<string>(File.Exists(FilePath) ? File.ReadAllLines(FilePath) : new string[0]); }
+        catch (Exception) { return new HashSet<string>(); }
+    }
+
+    public static bool IsLocked(string id) { return locked.Contains(id); }
+
+    // Disables all but the two outputs in use, for normal sound and calls.
+    public static void Lock(string output, string calls)
+    {
+        if (output == null || !Audio.IsActive(output)) { Unlock(); return; } // never leave the PC without sound
+        if (known.Count == 0) known = Load();
+        foreach (string id in Audio.ActiveOutputs())
+            if (id != output && id != calls && !known.Contains(id) && Audio.IsOnScreen(id))
+            {
+                // Saved first, so that it can always be enabled again.
+                File.AppendAllText(FilePath, id + Environment.NewLine);
+                known.Add(id);
+            }
+        // This also works for one that isn't connected now. It then comes back disabled.
+        foreach (string id in known)
+            if (id != output && id != calls && !locked.Contains(id) && Audio.SetEnabled(id, false)) locked.Add(id);
+    }
+
+    // Enables one that is about to be used.
+    public static void Open(string id)
+    {
+        if (!locked.Remove(id)) return;
+        Audio.SetEnabled(id, true);
+        for (int i = 0; i < 30 && !Audio.IsActive(id); i++) Thread.Sleep(50);
+    }
+
+    static void Unlock()
+    {
+        foreach (string id in locked) Audio.SetEnabled(id, true);
+        locked.Clear();
+    }
+
+    // Gives everything back to Windows, also what an earlier run left disabled.
+    public static void Release()
+    {
+        foreach (string id in Load()) Audio.SetEnabled(id, true);
+        locked.Clear();
+    }
+
+    public static void Forget()
+    {
+        Release();
+        File.Delete(FilePath);
+        known.Clear();
+    }
 }
 
 // ---------------------------------------------------------------- Start with Windows
@@ -1417,6 +1766,8 @@ static class Setup
     {
         CloseRunning();
         IconGrid.GiveBack();
+        try { SoundLock.Release(); }
+        catch (Exception) { } // no sound devices
         Startup.Remove(Exe);
         RemoveShortcut(StartMenu);
         RemoveShortcut(Desktop);
@@ -2155,6 +2506,13 @@ class ScreenSetup
         return new ScreenSetup { Screens = new List<ScreenConfig>(Array.ConvertAll(text.Split(';'), ScreenConfig.Parse)) };
     }
 
+    // Screens that aren't part of a setup normally stay as they are. This makes the ones connected now turn off instead.
+    public void TurnOffOthers()
+    {
+        foreach (string id in Displays.ConnectedIds())
+            if (!Screens.Exists(s => s.Id == id)) Screens.Add(new ScreenConfig { Id = id, On = false, Name = "", Rates = new int[0] });
+    }
+
     public bool IsActive(string primaryId)
     {
         var now = Displays.CurrentScreens();
@@ -2318,6 +2676,9 @@ static partial class Displays
         foreach (var s in plan) s.Bounds.Offset(-origin.X, -origin.Y);
         return plan;
     }
+
+    // Every screen that is connected, whether it is used or not.
+    public static HashSet<string> ConnectedIds() { return new HashSet<string>(ConnectedPaths().Keys); }
 
     public static int ApplyScreens(List<ScreenConfig> wanted, string primaryId, bool validateOnly)
     {
@@ -3606,7 +3967,7 @@ static class Audio
         IMMDevice device;
 
         IMMDeviceCollection found;
-        Check(devices.EnumAudioEndpoints((int)flow, 1, out found)); // 1 = active devices only
+        Check(devices.EnumAudioEndpoints((int)flow, 3, out found)); // 1 = active, 2 = disabled
         uint count;
         Check(found.GetCount(out count));
         var result = new List<AudioInfo>();
@@ -3615,6 +3976,9 @@ static class Audio
             string id;
             Check(found.Item(i, out device));
             Check(device.GetId(out id));
+            int state;
+            Check(device.GetState(out state));
+            if (state != 1 && !SoundLock.IsLocked(id)) continue; // disabled by the user
             result.Add(new AudioInfo { Id = id, Name = Names.For(flow == Flow.Output ? "output" : "input", id, NameOf(device)), IsDefault = id == defaultId });
         }
         return result;
@@ -3624,6 +3988,7 @@ static class Audio
     // Calls follow the switch unless they were already on a separate device, such as a headset's chat channel.
     public static void SetDefault(Flow flow, string id)
     {
+        SoundLock.Open(id);
         bool callsFollow = DefaultId(flow, 2) == DefaultId(flow, 1);
         SetRole(id, 0);
         SetRole(id, 1);
@@ -3642,6 +4007,33 @@ static class Audio
         if (((IMMDeviceEnumerator)new MMDeviceEnumerator()).GetDefaultAudioEndpoint((int)flow, role, out device) == 0)
             Check(device.GetId(out id));
         return id;
+    }
+
+    public static bool IsActive(string id)
+    {
+        IMMDevice device;
+        int state;
+        return ((IMMDeviceEnumerator)new MMDeviceEnumerator()).GetDevice(id, out device) == 0 && device.GetState(out state) == 0 && state == 1;
+    }
+
+    public static List<string> ActiveOutputs() { return List(Flow.Output).FindAll(d => IsActive(d.Id)).ConvertAll(d => d.Id); }
+
+    // The same as Allow and Don't allow in Windows' sound settings.
+    public static bool SetEnabled(string id, bool enabled)
+    {
+        return ((IPolicyConfig)new PolicyConfigClient()).SetEndpointVisibility(id, enabled ? 1 : 0) == 0;
+    }
+
+    // Whether it is the sound output of a TV or monitor (HDMI or DisplayPort).
+    public static bool IsOnScreen(string id)
+    {
+        IMMDevice device;
+        IPropertyStore store;
+        if (((IMMDeviceEnumerator)new MMDeviceEnumerator()).GetDevice(id, out device) != 0 || device.OpenPropertyStore(0, out store) != 0) return false;
+        var key = new PropertyKey { Format = new Guid("1da5d803-d492-4edd-8c23-e0c0ffee7f0e"), Id = 0 }; // the kind of connection
+        PropVariant value;
+        if (store.GetValue(ref key, out value) != 0) return false;
+        return value.Type == 19 && value.Pointer.ToInt64() == 9;
     }
 
     static string NameOf(IMMDevice device)
@@ -3671,6 +4063,19 @@ interface IMMDeviceEnumerator
 {
     [PreserveSig] int EnumAudioEndpoints(int flow, int stateMask, out IMMDeviceCollection devices);
     [PreserveSig] int GetDefaultAudioEndpoint(int flow, int role, out IMMDevice device);
+    [PreserveSig] int GetDevice([MarshalAs(UnmanagedType.LPWStr)] string id, out IMMDevice device);
+    [PreserveSig] int RegisterEndpointNotificationCallback(IMMNotificationClient client);
+    [PreserveSig] int UnregisterEndpointNotificationCallback(IMMNotificationClient client);
+}
+
+[ComImport, Guid("7991EEC9-7E89-4D85-8390-6C703CEC60C0"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IMMNotificationClient
+{
+    [PreserveSig] int OnDeviceStateChanged([MarshalAs(UnmanagedType.LPWStr)] string id, int state);
+    [PreserveSig] int OnDeviceAdded([MarshalAs(UnmanagedType.LPWStr)] string id);
+    [PreserveSig] int OnDeviceRemoved([MarshalAs(UnmanagedType.LPWStr)] string id);
+    [PreserveSig] int OnDefaultDeviceChanged(int flow, int role, [MarshalAs(UnmanagedType.LPWStr)] string id);
+    [PreserveSig] int OnPropertyValueChanged([MarshalAs(UnmanagedType.LPWStr)] string id, PropertyKey key);
 }
 
 [ComImport, Guid("0BD7A1BE-7A1A-44DB-8397-CC5392387B5E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -3686,6 +4091,7 @@ interface IMMDevice
     [PreserveSig] int Activate(ref Guid iid, int context, IntPtr args, out IntPtr result);
     [PreserveSig] int OpenPropertyStore(int access, out IPropertyStore store);
     [PreserveSig] int GetId([MarshalAs(UnmanagedType.LPWStr)] out string id);
+    [PreserveSig] int GetState(out int state);
 }
 
 [ComImport, Guid("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
@@ -3704,4 +4110,5 @@ interface IPolicyConfig
     void Unused1(); void Unused2(); void Unused3(); void Unused4(); void Unused5();
     void Unused6(); void Unused7(); void Unused8(); void Unused9(); void Unused10();
     [PreserveSig] int SetDefaultEndpoint([MarshalAs(UnmanagedType.LPWStr)] string id, int role);
+    [PreserveSig] int SetEndpointVisibility([MarshalAs(UnmanagedType.LPWStr)] string id, int visible);
 }
