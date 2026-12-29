@@ -17,7 +17,7 @@ using Microsoft.Win32;
 
 static class App
 {
-    public const string Name = "QuickSwitch", Version = "1.2.0";
+    public const string Name = "QuickSwitch", Version = "1.2.1";
     public static readonly int CloseMessage = RegisterWindowMessage(Name + ".Close"); // sent by the setup
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int RegisterWindowMessage(string name);
 }
@@ -308,7 +308,7 @@ class Tray : IDisposable
 
         if (!hidden.Contains(Hidden.DeviceHotkeys)) menu.Items.Add("Device hotkeys...", null, delegate { EditHotkeys(); });
         if (!hidden.Contains(Hidden.Rename)) menu.Items.Add("Rename devices...", null, delegate { EditNames(); });
-        bool startup = Startup.Enabled;
+        bool startup = Startup.Enabled && Startup.Starts(Application.ExecutablePath);
         if (!hidden.Contains(Hidden.StartWithWindows)) Item("Start with Windows", startup, Keys.None).Click += delegate
         {
             try { Startup.Set(!startup); }
@@ -1656,13 +1656,14 @@ static class Startup
 
     public static void Set(bool on) { Set(on, Application.ExecutablePath); }
 
-    // Removes the entry if it starts this exe.
-    public static void Remove(string exe)
+    // Whether the entry is for this exe and not for another copy.
+    public static bool Starts(string exe)
     {
         using (var run = Registry.CurrentUser.OpenSubKey(RunKey))
-            if (run == null || !("\"" + exe + "\"").Equals(run.GetValue(Name) as string, StringComparison.OrdinalIgnoreCase)) return;
-        Set(false);
+            return run != null && ("\"" + exe + "\"").Equals(run.GetValue(Name) as string, StringComparison.OrdinalIgnoreCase);
     }
+
+    public static void Remove(string exe) { if (Starts(exe)) Set(false); }
 
     public static void Set(bool on, string exe)
     {
@@ -1678,7 +1679,11 @@ static class Startup
         try
         {
             using (var run = Registry.CurrentUser.OpenSubKey(RunKey, true))
-                if (run != null && run.GetValue(Name) != null && !Command.Equals(run.GetValue(Name))) run.SetValue(Name, Command);
+            {
+                string old = run == null ? null : run.GetValue(Name) as string;
+                if (old == null || old == Command) return;
+                if (!File.Exists(old.Trim('"'))) run.SetValue(Name, Command); // otherwise it belongs to another copy, such as the installed one
+            }
         }
         catch (Exception) { } // switching still works without it
     }
