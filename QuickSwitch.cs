@@ -17,7 +17,7 @@ using Microsoft.Win32;
 
 static class App
 {
-    public const string Name = "QuickSwitch", Version = "1.2.1";
+    public const string Name = "QuickSwitch", Version = "1.2.2";
     public static readonly int CloseMessage = RegisterWindowMessage(Name + ".Close"); // sent by the setup
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int RegisterWindowMessage(string name);
 }
@@ -70,7 +70,11 @@ static class Program
             Microsoft.Win32.SystemEvents.SessionEnding += delegate { IconKeeper.OnExit(); };
             IconKeeper.Start(args.Length == 1 && args[0] == "--restore-icons");
             ThreadPool.QueueUserWorkItem(delegate { Thread.Sleep(5000); Updater.CleanUp(); }); // after an update
-            using (var tray = new Tray()) Application.Run();
+            using (var tray = new Tray())
+            {
+                if (args.Length == 1 && args[0] == Setup.Updated) tray.ShowUpdated();
+                Application.Run();
+            }
             IconKeeper.OnExit();
             if (SetupGuard.Enabled) SoundLock.Release();
         }
@@ -146,6 +150,11 @@ class Tray : IDisposable
         }
         catch (Exception ex) { error = ex.Message; }
         if (error != null) icon.ShowBalloonTip(5000, "Some hotkeys aren't working", error, ToolTipIcon.Warning);
+    }
+
+    public void ShowUpdated()
+    {
+        icon.ShowBalloonTip(5000, "QuickSwitch is updated", "You now have version " + App.Version + ".", ToolTipIcon.Info);
     }
 
     static List<Hotkey> AllKeys(List<Hotkey> hotkeys, List<Profile> profiles)
@@ -1697,6 +1706,7 @@ static class Setup
 {
     const string UninstallKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\" + App.Name;
     const string SettingFiles = "QuickSwitch.*.txt";
+    public const string Updated = "--updated"; // starts the program with a message that it is updated
 
     public static string Folder { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", App.Name); } }
     static string Exe { get { return Path.Combine(Folder, App.Name + ".exe"); } }
@@ -1715,23 +1725,24 @@ static class Setup
         if (!remove && Path.GetFileName(Application.ExecutablePath).IndexOf("Setup", StringComparison.OrdinalIgnoreCase) < 0) return false;
         Application.EnableVisualStyles();
         int replace = Array.IndexOf(args, "--replace");
+        bool errors = Array.IndexOf(args, "--errors") >= 0; // only used by the updater
         try
         {
             if (quiet && !remove && replace >= 0 && replace + 1 < args.Length) Replace(args[replace + 1]);
             else if (quiet && remove) Remove(Array.IndexOf(args, "--delete-settings") >= 0);
-            else if (quiet) Install(Array.IndexOf(args, "--startup") >= 0, Array.IndexOf(args, "--desktop") >= 0, null);
+            else if (quiet) Install(Array.IndexOf(args, "--startup") >= 0, Array.IndexOf(args, "--desktop") >= 0, null, errors);
             else using (var form = new SetupForm(remove)) Application.Run(form);
         }
         catch (Exception ex)
         {
-            if (!quiet || Array.IndexOf(args, "--errors") >= 0) MessageBox.Show(ex.Message, App.Name, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            if (!quiet || errors) MessageBox.Show(ex.Message, App.Name, MessageBoxButtons.OK, MessageBoxIcon.Error);
             result = 1;
         }
         return true;
     }
 
     // Copies the settings of another copy if settingsFrom is given.
-    public static void Install(bool startup, bool desktop, string settingsFrom)
+    public static void Install(bool startup, bool desktop, string settingsFrom, bool updated)
     {
         CloseRunning();
         Directory.CreateDirectory(Folder);
@@ -1755,7 +1766,7 @@ static class Setup
             key.SetValue("NoModify", 1, RegistryValueKind.DWord);
             key.SetValue("NoRepair", 1, RegistryValueKind.DWord);
         }
-        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Exe) { WorkingDirectory = Folder });
+        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Exe, updated ? Updated : "") { WorkingDirectory = Folder });
     }
 
     // Updates a portable copy where it is.
@@ -1763,8 +1774,13 @@ static class Setup
     {
         if (!File.Exists(exe)) throw new FileNotFoundException("QuickSwitch isn't there any more: " + exe);
         CloseRunning();
-        try { File.WriteAllBytes(exe, File.ReadAllBytes(Application.ExecutablePath)); }
-        finally { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe) { WorkingDirectory = Path.GetDirectoryName(exe) }); }
+        string arguments = "";
+        try
+        {
+            File.WriteAllBytes(exe, File.ReadAllBytes(Application.ExecutablePath));
+            arguments = Updated;
+        }
+        finally { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe, arguments) { WorkingDirectory = Path.GetDirectoryName(exe) }); }
     }
 
     public static void Remove(bool deleteSettings)
@@ -1875,7 +1891,7 @@ class SetupForm : ScaledForm
             try
             {
                 if (remove) Setup.Remove(settings.Checked);
-                else Setup.Install(startup.Checked, desktop.Checked, other != null && settings.Checked ? other : null);
+                else Setup.Install(startup.Checked, desktop.Checked, other != null && settings.Checked ? other : null, false);
                 MessageBox.Show(this, remove ? "QuickSwitch has been removed." : "QuickSwitch is running. Its icon is by the clock; it may be behind the small arrow.", App.Name);
                 Close();
             }
